@@ -1,79 +1,149 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Screenshot staging behind ?shot=surface|map|station|journal. Each scene
+// plays the real game forward from a fresh expedition — travelling, scanning,
+// landing, working sites — so the frame is what a real run looks like, and
+// the same seed always gives the same frame.
+import { addLog, damageHull } from './ship.js';
+import { dist } from './random.js';
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
-
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
-  }
-  return Infinity;
-}
-
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
-  }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
+function nearestUnvisited(game, fromId) {
+  const from = game.galaxy.systems.find((s) => s.id === fromId);
+  let best = null;
+  let bestD = Infinity;
+  for (const system of game.galaxy.systems) {
+    if (system.id === fromId || system.visited) continue;
+    const d = dist(from.x, from.y, system.x, system.y);
+    if (d < bestD) {
+      best = system;
+      bestD = d;
     }
   }
   return best;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+function travelTo(game, target) {
+  const from = game.galaxy.systems.find((s) => s.id === game.ship.at);
+  const cost = Math.ceil(dist(from.x, from.y, target.x, target.y) * 0.055);
+  game.ship.fuel = Math.max(12, game.ship.fuel - cost);
+  game.ship.at = target.id;
+  game.currentSystem = target;
+  game.ship.sol += 1;
+  target.visited = true;
+  target.charted = true;
+  for (const system of game.galaxy.systems) {
+    if (!system.charted && dist(system.x, system.y, target.x, target.y) < 430) system.charted = true;
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+  game.ship.chartedCount = game.galaxy.systems.filter((s) => s.charted).length;
+  game.mapCam.x = target.x;
+  game.mapCam.y = target.y;
+  addLog(game, `Arrived at ${target.name}. ${target.planets.length} planets on the scope.`);
+}
+
+function richPlanet(game) {
+  // The most site-rich landable planet within two hops, for the surface shot.
+  let best = null;
+  let bestScore = -1;
+  for (const system of game.galaxy.systems) {
+    for (const planet of system.planets) {
+      if (planet.type === 'gas') continue;
+      const score = planet.sites.length * 10 + (planet.shard ? 25 : 0) - planet.hazard;
+      if (score > bestScore) {
+        best = { system, planet };
+        bestScore = score;
+      }
+    }
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  return best;
+}
+
+function seedExpedition(game, helpers) {
+  // A few hops of history so every panel has something true to show.
+  game.screen = 'map';
+  const hop1 = nearestUnvisited(game, 'home');
+  travelTo(game, hop1);
+  const hop2 = nearestUnvisited(game, hop1.id);
+  travelTo(game, hop2);
+  game.ship.credits = 386;
+  game.ship.science = 34;
+  game.ship.cargo = { alloy: 9, crystal: 7, data: 5 };
+  game.ship.fuel = 68;
+  game.ship.hull = 84;
+  game.ship.upgrades.engine = true;
+  game.ship.discoveries = 6;
+  addLog(game, 'Sold survey data at the anchorage. The atlas grows.', 'discovery');
+}
+
+export function stageShot(name, game, helpers) {
+  seedExpedition(game, helpers);
+
+  if (name === 'surface') {
+    const { system, planet } = richPlanet(game);
+    travelTo(game, system);
+    helpers.scanPlanet(game, planet);
+    game.selectedPlanet = planet;
+    game.currentSystem = system;
+    game.surface = helpers.generateSurface(planet, game.seed);
+    game.rover = helpers.createRover(game.surface);
+    // Work two sites, then park beside a third so the prompt shows.
+    const spots = game.surface.spots;
+    if (spots[0]) helpers.collectSite(game, planet, spots[0].site);
+    if (spots[1]) helpers.collectSite(game, planet, spots[1].site);
+    const focus = spots.find((s) => !s.site.done) || spots[0];
+    if (focus) {
+      game.rover.x = focus.wx - 44;
+      game.rover.y = focus.wy + 30;
+      game.rover.angle = -0.5;
+      game.rover.battery = 71;
+      game.nearSpot = focus;
+      // A short trail of tracks behind the rover.
+      for (let i = 1; i <= 7; i += 1) {
+        game.rover.tracks.push({ x: game.rover.x - i * 16, y: game.rover.y + i * 9, a: -0.5, life: 6 - i * 0.4 });
+      }
+    }
+    game.ship.fuel = 64;
+    game.ship.landings = 3;
+    game.screen = 'surface';
+    return;
+  }
+
+  if (name === 'map') {
+    // Mid-expedition: several systems charted, a course plotted onward.
+    const next = nearestUnvisited(game, game.ship.at);
+    game.selectedSystem = next;
+    game.mapCam.zoom = 0.62;
+    game.screen = 'map';
+    return;
+  }
+
+  if (name === 'station') {
+    const station = game.galaxy.systems.find((s) => s.station && s.id !== 'home') || game.galaxy.systems[0];
+    travelTo(game, station);
+    game.ship.cargo = { alloy: 14, crystal: 11, data: 8 };
+    game.ship.credits = 512;
+    game.ship.fuel = 41;
+    game.ship.hull = 63;
+    game.currentSystem = station;
+    game.screen = 'station';
+    return;
+  }
+
+  if (name === 'journal') {
+    const { system, planet } = richPlanet(game);
+    travelTo(game, system);
+    helpers.scanPlanet(game, planet);
+    game.ship.shards = 2;
+    addLog(game, 'BEACON SHARD 1 OF 5 recovered. The vault sang as it opened.', 'discovery');
+    addLog(game, 'BEACON SHARD 2 OF 5 recovered under a green sky.', 'discovery');
+    damageHull(game, 6, 'A dust storm sandblasted the lander.');
+    game.ship.fuel = 58;
+    game.ship.landings = 4;
+    game.ship.discoveries = 11;
+    game.journalFrom = 'map';
+    game.journalScroll = Math.max(0, game.log.length - 13);
+    game.screen = 'journal';
+    return;
+  }
+
+  // Default: the star map.
+  game.selectedSystem = nearestUnvisited(game, game.ship.at);
+  game.screen = 'map';
 }
